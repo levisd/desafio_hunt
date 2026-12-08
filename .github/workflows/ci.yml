@@ -1,0 +1,55 @@
+
+name: Backend CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript validation
+        run: npx tsc --noEmit
+
+      - name: Run unit tests
+        run: npm test -- --runInBand
+
+      - name: Build application
+        run: npm run build
+
+      - name: Validate Docker Compose
+        run: docker compose config --quiet
+
+      - name: Build and start distributed infrastructure
+        run: docker compose up -d --build --scale api=3 --scale worker=2 --wait --wait-timeout 180
+
+      - name: Run integration tests
+        run: npm run test:e2e
+        env:
+          BASE_URL: http://localhost:8080
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose logs --tail=150
+
+      - name: Stop infrastructure
+        if: always()
+        run: docker compose down -v

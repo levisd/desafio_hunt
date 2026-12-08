@@ -22,6 +22,12 @@ import {
 
 import { PaymentService } from './payment.service';
 
+import {
+  reservationsConfirmed,
+  reservationsCanceled,
+  reservationProcessingDuration,
+} from '../observability/metrics';
+
 @Injectable()
 export class WorkerService {
   private readonly logger = new Logger(
@@ -73,7 +79,7 @@ export class WorkerService {
 
     const finalStatus = approved
       ? ReservationStatus.CONFIRMED
-      : ReservationStatus.CANCELED;
+      : ReservationStatus.CANCELLED;
 
     const session = await this.connection.startSession();
 
@@ -137,9 +143,30 @@ export class WorkerService {
       );
 
       if (changed) {
-        this.logger.log(
-          `Reserva ${id}: ${finalStatus}`,
+        if (approved) {
+          reservationsConfirmed.inc();
+        } else {
+          reservationsCanceled.inc();
+        }
+
+        const duration = Math.max(
+          0,
+          (Date.now() - reservation.createdAt.getTime()) / 1000,
         );
+
+        reservationProcessingDuration.observe(
+          { status: finalStatus },
+          duration,
+        );
+
+        this.logger.log({
+          event: 'reservation_processed',
+          service: 'worker',
+          reservation_id: id,
+          status: finalStatus,
+          approved,
+          duration_ms: Math.round(duration * 1000),
+        });
       } else {
         this.logger.log(
           `Reserva ${id} ja processada por outro worker`,

@@ -15,6 +15,8 @@ import {
 import { Connection, Model, Types } from 'mongoose';
 import { createHash } from 'node:crypto';
 
+import { reservationsCreated } from '../observability/metrics';
+
 import {
   Reservation,
   ReservationDocument,
@@ -139,7 +141,10 @@ export class ReservationsService {
               });
             }
 
-            return this.formatReservation(repeated);
+            return {
+              reservation: this.formatReservation(repeated),
+              created: false,
+            };
           }
 
           const event = await this.eventModel
@@ -237,11 +242,20 @@ export class ReservationsService {
             { session },
           );
 
-          return this.formatReservation(reservation);
+          return {
+            reservation: this.formatReservation(reservation),
+            created: true,
+          };
         },
       );
 
-      return result;
+      // Incrementa a métrica somente após o commit
+      // bem-sucedido de uma nova reserva.
+      if (result.created) {
+        reservationsCreated.inc();
+      }
+
+      return result.reservation;
     } catch (error) {
       if (
         typeof error === 'object' &&

@@ -9,6 +9,7 @@ import { ReservationsModule } from './reservations/reservations.module';
 import { OutboxModule } from './outbox/outbox.module';
 import { MessagingModule } from './messaging/messaging.module';
 import { HealthModule } from './health/health.module';
+import { ObservabilityModule } from './observability/observability.module';
 
 @Module({
   imports: [
@@ -24,14 +25,11 @@ import { HealthModule } from './health/health.module';
     }),
 
     EventsModule,
-
     ReservationsModule,
-
     OutboxModule,
-
     MessagingModule,
-
     HealthModule,
+    ObservabilityModule,
   ],
   controllers: [AppController],
   providers: [AppService],

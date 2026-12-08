@@ -1,15 +1,31 @@
+
 import { Test, TestingModule } from '@nestjs/testing';
 import { EventsController } from './events.controller';
+import { EventsService } from './events.service';
 
 describe('EventsController', () => {
   let controller: EventsController;
 
   beforeEach(async () => {
-    const module: TestingModule = await Test.createTestingModule({
-      controllers: [EventsController],
-    }).compile();
+    const module: TestingModule =
+      await Test.createTestingModule({
+        controllers: [EventsController],
+        providers: [
+          {
+            provide: EventsService,
+            useValue: {
+              create: jest.fn(),
+              findOne: jest.fn(),
+              findSeats: jest.fn(),
+              update: jest.fn(),
+            },
+          },
+        ],
+      }).compile();
 
-    controller = module.get<EventsController>(EventsController);
+    controller = module.get<EventsController>(
+      EventsController,
+    );
   });
 
   it('should be defined', () => {

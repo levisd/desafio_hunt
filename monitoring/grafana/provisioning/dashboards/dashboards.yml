@@ -1,0 +1,13 @@
+
+apiVersion: 1
+
+providers:
+  - name: Seat Reservation
+    orgId: 1
+    folder: Seat Reservation
+    type: file
+    disableDeletion: false
+    editable: true
+    updateIntervalSeconds: 10
+    options:
+      path: /var/lib/grafana/dashboards
