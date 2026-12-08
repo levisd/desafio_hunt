@@ -1,0 +1,32 @@
+# Dependencias
+node_modules/
+
+# Compilacao
+dist/
+build/
+*.tsbuildinfo
+
+# Testes
+coverage/
+
+# Variaveis de ambiente
+.env
+.env.*
+!.env.example
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Arquivos temporarios
+tmp/
+temp/
