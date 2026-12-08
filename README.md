@@ -1,250 +1,589 @@
-# Desafio Backend — Reserva de Assentos
 
-Processo seletivo Backend (Pleno e Sênior).
+# Seat Reservation — Backend Challenge
 
-| | |
-|---|---|
-| **Prazo** | 7 dias corridos a partir do recebimento deste link |
-| **Esforço estimado** | Cerca de 6 horas (aplicação + infra local simples) |
-| **Stack obrigatória** | NestJS (TypeScript), MongoDB, Grafana |
-| **Mensageria** | Livre: escolha e justifique (RabbitMQ, Azure Service Bus, NATS, Kafka, Redis Streams…) |
-| **Uso de IA** | Permitido (veja [Uso de IA](#uso-de-ia)) |
+[![Backend CI](https://github.com/levisd/desafio_hunt/actions/workflows/ci.yml/badge.svg)](https://github.com/levisd/desafio_hunt/actions/workflows/ci.yml)
 
----
+Sistema distribuído de reserva de assentos para eventos, com controle de concorrência, idempotência persistida, processamento assíncrono de pagamentos e observabilidade.
 
-## Antes de tudo: por que este repositório é seguro
+## 1. Tecnologias
 
-Golpes com vagas falsas que pedem para clonar um projeto e rodar `npm install` ficaram comuns. Este repositório foi feito para você auditar em poucos minutos antes de executar qualquer coisa:
+- Node.js 24
+- TypeScript
+- NestJS
+- MongoDB 8 com Replica Set
+- Mongoose
+- RabbitMQ
+- Nginx
+- Docker e Docker Compose
+- Prometheus
+- Grafana
+- OpenTelemetry
+- Grafana Tempo
+- Jest
+- k6
+- GitHub Actions
 
-- **Não há código da aplicação, `package.json` nem dependências.** O conteúdo é só: este README, o contrato da API (`openapi.yaml`), os cenários de teste do k6 (`k6/`) e um script shell curto (`scripts/chaos.sh`) que usa apenas `docker`.
-- Os cenários do k6 rodam dentro do container oficial do k6, num runtime JavaScript próprio: sem Node, sem npm, sem acesso a shell.
-- **Você pode fazer tudo no GitHub Codespaces**, sem executar nada na sua máquina (*Code → Codespaces*; a imagem padrão já tem Docker). Recomendamos a máquina de 4 cores.
-- Nunca vamos pedir que você baixe arquivos de fora deste repositório, execute binários ou instale extensões. Nosso contato é sempre pelo e-mail `<EMAIL_RECRUTAMENTO>`.
-- Da nossa parte, também não executamos o seu código em máquinas pessoais: ele roda num ambiente efêmero e isolado, destruído após a avaliação.
+## 2. Executando o projeto
 
----
+### Pré-requisitos
 
-## O problema
+- Git
+- Docker
+- Docker Compose v2
 
-Uma plataforma de venda de ingressos (fictícia) precisa de uma API de reserva de assentos. Quando as vendas de um show abrem, milhares de pessoas disputam os mesmos lugares ao mesmo tempo, e a API roda com **várias réplicas** atrás de um balanceador.
+Não é necessário instalar Node.js localmente para executar a aplicação via Docker.
 
-Regras de negócio:
-
-1. **Um assento nunca pode ser reservado ou vendido para duas pessoas.**
-2. **Reserva de vários assentos é tudo-ou-nada**: se um dos assentos pedidos não estiver disponível, nenhum é reservado.
-3. **Clientes reenviam requisições** (timeout, rede móvel). A mesma requisição reenviada com o mesmo header `Idempotency-Key` não pode criar outra reserva: deve devolver a mesma reserva.
-4. **Edições concorrentes do evento não podem se sobrescrever em silêncio**: quem edita a partir de uma versão desatualizada recebe erro.
-5. **O pagamento é assíncrono**: a reserva nasce `PENDING`; um *worker* processa o pagamento (simulado) e a reserva termina `CONFIRMED` (assentos vendidos) ou `CANCELLED` (assentos liberados). Nenhuma reserva pode ficar `PENDING` para sempre.
-
-> Soluções que guardam estado na memória do processo (locks, mutex, caches de idempotência) funcionam com uma réplica e falham com três. Os testes automáticos rodam com três.
-
----
-
-## Contrato da API
-
-O **`openapi.yaml` é a referência completa**. O resumo abaixo basta para começar.
-
-Todos os erros seguem o formato:
-
-```json
-{ "code": "SEAT_UNAVAILABLE", "message": "Assento B7 indisponível" }
-```
-
-### Eventos
-
-**`POST /events`** cria um evento e seus assentos. Fileiras são letras (`A`, `B`, …) e assentos são numerados a partir de 1: `A1`, `A2`, …, `B1`, …
-
-```jsonc
-// request
-{ "name": "Show de Abertura", "startsAt": "2027-03-10T20:00:00Z", "rows": 10, "seatsPerRow": 20 }
-
-// 201 Created (header ETag: "1")
-{
-  "id": "6650f1…",
-  "name": "Show de Abertura",
-  "startsAt": "2027-03-10T20:00:00Z",
-  "version": 1,
-  "seats": { "total": 200, "available": 200, "held": 0, "sold": 0 }
-}
-```
-
-Limites: `rows` de 1 a 26, `seatsPerRow` de 1 a 100. Dados inválidos → `400`.
-
-**`GET /events/:id`** devolve o mesmo corpo, com o header `ETag` da versão atual. `404` se não existir.
-
-**`PATCH /events/:id`** edita `name` e/ou `startsAt`.
-
-- Header **`If-Match`** obrigatório, com o valor do `ETag` lido antes (ex.: `"1"`).
-- `200` com a nova versão e o novo `ETag`. A `version` só muda em edições do evento, nunca por causa de reservas.
-- `412 VERSION_MISMATCH` se a versão não for a atual · `428 PRECONDITION_REQUIRED` sem `If-Match` · `404`.
-
-**`GET /events/:id/seats`** devolve o mapa de assentos:
-
-```json
-[
-  { "id": "A1", "status": "AVAILABLE", "reservationId": null },
-  { "id": "A2", "status": "HELD", "reservationId": "6650f2…" },
-  { "id": "A3", "status": "SOLD", "reservationId": "6650f0…" }
-]
-```
-
-### Reservas
-
-**`POST /events/:id/reservations`** reserva de 1 a 6 assentos. Header **`Idempotency-Key`** obrigatório (string de até 64 caracteres); sem ele → `400`.
-
-```jsonc
-// request
-{ "seatIds": ["B7", "B8"] }
-
-// 201 Created
-{
-  "id": "6650f2…",
-  "eventId": "6650f1…",
-  "seatIds": ["B7", "B8"],
-  "status": "PENDING",
-  "createdAt": "2026-12-04T15:00:00.000Z",
-  "updatedAt": "2026-12-04T15:00:00.000Z"
-}
-```
-
-| Situação | Resposta |
-|---|---|
-| Todos os assentos disponíveis | `201`; os assentos ficam `HELD` com este `reservationId` |
-| Algum assento indisponível | `409 SEAT_UNAVAILABLE`; **nenhum** assento é reservado |
-| Assento inexistente, repetido na lista, ou mais de 6 | `400` |
-| Evento inexistente | `404` |
-| Mesma `Idempotency-Key` e mesmo corpo de uma reserva já criada | `201` com **a mesma reserva** (mesmo `id`) |
-| Mesma `Idempotency-Key` enquanto a primeira requisição ainda está em processamento | `409 IDEMPOTENCY_KEY_IN_PROGRESS`, ou aguardar e devolver o resultado da primeira |
-| Mesma `Idempotency-Key` com corpo diferente | `422 IDEMPOTENCY_KEY_REUSED` |
-
-**`GET /reservations/:id`** devolve o mesmo formato do `201`, com o `status` atual: `PENDING`, `CONFIRMED` ou `CANCELLED`.
-
-### Saúde
-
-- `GET /health/live`: o processo está vivo.
-- `GET /health/ready`: pronto para receber tráfego.
-
-### Worker de pagamento
-
-Ao criar uma reserva, a API publica um evento (ex.: `ReservationCreated`) na fila. Um **worker**, processo separado da API, consome o evento e simula o gateway de pagamento:
-
-- espera um tempo aleatório entre `PAYMENT_MIN_LATENCY_MS` (padrão `200`) e `PAYMENT_MAX_LATENCY_MS` (padrão `1500`);
-- recusa com probabilidade `PAYMENT_DECLINE_RATE` (padrão `0.2`);
-- aprovado → reserva `CONFIRMED` e assentos `SOLD`; recusado → reserva `CANCELLED` e assentos de volta a `AVAILABLE`.
-
-Essas três variáveis precisam ser configuráveis pelo ambiente de quem sobe a stack (ex.: `PAYMENT_DECLINE_RATE: ${PAYMENT_DECLINE_RATE:-0.2}` no compose).
-
----
-
-## Requisitos obrigatórios
-
-### Aplicação
-
-- API e worker como processos separados (podem compartilhar código no mesmo repositório).
-- As regras 1 a 5 valem com várias réplicas da API e do worker.
-
-### Testes
-
-- Testes unitários das regras de domínio e testes de integração com MongoDB real.
-- Pelo menos um teste automatizado de concorrência.
-- `npm test` roda a suíte inteira.
-
-### Infra e containers
-
-**Você monta tudo**: `Dockerfile` da aplicação e um `compose.yaml` na raiz do repositório que sobe a API, o worker, o MongoDB, a fila, um balanceador de carga e a stack de observabilidade com Grafana.
-
-Regras, porque a avaliação automática depende delas:
-
-- A partir de um clone limpo, este comando sobe tudo, sem nenhum passo manual:
-
-  ```bash
-  docker compose up -d --build --scale api=3 --scale worker=2
-  ```
-
-- Os serviços da aplicação se chamam **`api`** e **`worker`**.
-- A API fica acessível em **`http://localhost:8080`**, com o balanceador distribuindo as requisições entre as réplicas.
-- O Grafana fica em **`http://localhost:3000`**, já com as fontes de dados e o seu dashboard configurados ao subir (provisionamento por arquivo, sem cliques). Documente o login, ou habilite acesso anônimo.
-- Tudo roda localmente: sem contas em nuvem nem credenciais externas. Se escolher Azure Service Bus, use o emulador.
-- A stack inteira precisa rodar numa máquina com 2 vCPUs e 7 GB de RAM.
-
-A infra **não precisa ser de produção**: imagens oficiais e configuração simples bastam. Na conversa técnica você vai operar essa stack ao vivo, então entenda cada peça.
-
-### CI
-
-- Um workflow do GitHub Actions no seu repositório que, a cada push, gera a imagem Docker e roda `npm test`.
-- O workflow precisa estar verde no commit entregue.
-
-### Observabilidade
-
-- Stack livre: componentes separados (Prometheus, Loki, Tempo…) ou uma imagem tudo-em-um. Justifique a escolha no README.
-- No Grafana precisam aparecer:
-  - **métricas** de latência, taxa e erros por rota, e métricas de negócio (reservas criadas, confirmadas e canceladas; conflitos por código de erro; tempo entre a criação e a confirmação);
-  - **logs** estruturados (JSON) com o `trace_id`;
-  - **traces** das requisições HTTP.
-- O dashboard fica versionado no repositório (JSON) e é carregado automaticamente.
-
-### README da sua solução
-
-- Como rodar e testar.
-- Decisões tomadas, alternativas consideradas e trade-offs.
-- O que faria com mais tempo e limitações conhecidas.
-- Como você usou IA (ferramentas e em quê).
-
-## Diferenciais (opcionais)
-
-Não esperamos todos. Prefira poucos, bem feitos e bem explicados.
-
-- Nenhuma reserva fica sem o evento publicado, mesmo se o processo cair entre salvar e publicar (ex.: transactional outbox).
-- Trace contínuo da requisição HTTP até o processamento no worker (contexto propagado pela mensagem).
-- Falhas transitórias do gateway (`PAYMENT_TRANSIENT_ERROR_RATE`): retry com backoff e fila de mensagens mortas (DLQ).
-- Expiração de reservas `PENDING` após `HOLD_TTL_SECONDS`, correta com várias réplicas.
-- Desligamento gracioso: ao receber `SIGTERM`, parar de consumir e terminar o que estiver em processamento.
-- CI que sobe a stack completa e roda os cenários do k6.
-- Sugestão de alertas (regras no Grafana) e decisões registradas em ADRs curtos.
-
----
-
-## Como vamos avaliar
-
-1. **Testes automáticos**, num ambiente efêmero e isolado: sobe a sua stack com o comando acima (3 réplicas da API e 2 workers) e roda os mesmos cenários que estão na pasta `k6/`. **Rode-os você também antes de entregar.**
-2. **Leitura do código.**
-3. **Conversa técnica de cerca de 2h15**: você apresenta a solução, opera a stack ao vivo (subir, escalar, derrubar serviços, ler logs) e mostra o Grafana. Depois conversamos sobre trechos do seu código, fazemos uma pequena alteração ao vivo e discutimos como a solução escalaria e iria para produção.
-
-### Uso de IA
-
-Pode usar à vontade. Na conversa vamos navegar pelo seu código e pela sua infra e pedir que você explique, critique e modifique trechos específicos, então entenda tudo o que entregar. Dizer "isso eu não sei" vale mais do que improvisar.
-
----
-
-## Rodando os cenários do k6
-
-Com a sua stack de pé:
+### Clonar o repositório
 
 ```bash
-# Linux e Codespaces
-docker run --rm --network host -v "$PWD/k6:/scripts:ro" grafana/k6:2.4.0 run /scripts/double-booking.js
-
-# macOS e Windows (Docker Desktop)
-docker run --rm -e BASE_URL=http://host.docker.internal:8080 -v "$PWD/k6:/scripts:ro" grafana/k6:2.4.0 run /scripts/double-booking.js
+git clone https://github.com/levisd/desafio_hunt.git
+cd desafio_hunt
 ```
 
-Se tiver o k6 instalado, `k6 run k6/double-booking.js` também funciona.
+### Subir a infraestrutura
 
-| Cenário | O que verifica |
+```bash
+docker compose up -d --build --scale api=3 --scale worker=2
+```
+
+Verificar os serviços:
+
+```bash
+docker compose ps
+```
+
+Aguardar as APIs, o MongoDB e o RabbitMQ ficarem saudáveis.
+
+### Endereços
+
+| Serviço | Endereço |
 |---|---|
-| `k6/double-booking.js` | Muitos clientes disputando os mesmos assentos: nenhum assento em duas reservas, tudo-ou-nada, estado final consistente |
-| `k6/lost-update.js` | Várias edições simultâneas com o mesmo `If-Match`: exatamente uma vence |
-| `k6/idempotency.js` | Reenvios com a mesma `Idempotency-Key`, em sequência e em paralelo |
-| `scripts/chaos.sh` | Cria reservas, derruba um worker no meio do processamento e religa: nenhuma reserva pode ficar presa em `PENDING` |
-| `k6/load.js` | Carga crescente, apenas observacional: acompanhe no seu Grafana |
+| API / Nginx | http://localhost:8080 |
+| Grafana | http://localhost:3000 |
+| Prometheus | http://localhost:9090 |
+| RabbitMQ Management | http://localhost:15672 |
+| MongoDB | localhost:27017 |
 
-O cenário passa quando o k6 termina sem thresholds violados. Mensagens começando com `VIOLAÇÃO` no log explicam o que deu errado.
+### Credenciais locais
 
----
+Grafana:
 
-## Entrega
+- Usuário: admin
+- Senha: admin
+- Visualização anônima habilitada
 
-1. Crie seu repositório a partir deste template (*Use this template*). Público é o preferido; se quiser privado, dê acesso de leitura à conta `<CONTA_RECRUTAMENTO>`.
-2. Até o fim do prazo, envie para `<EMAIL_RECRUTAMENTO>` a URL do repositório e o **SHA do commit** a ser avaliado.
+RabbitMQ:
 
-Dúvidas sobre o enunciado: mande um e-mail. Toda resposta que esclarecer o enunciado é enviada a todos os candidatos.
+- Usuário: app
+- Senha: localdev
+
+Essas credenciais são destinadas exclusivamente ao ambiente local de desenvolvimento.
+
+## 3. Arquitetura
+
+```mermaid
+flowchart TD
+    Client[Cliente / k6] --> Nginx[Nginx]
+
+    Nginx --> API1[API 1]
+    Nginx --> API2[API 2]
+    Nginx --> API3[API 3]
+
+    API1 --> Mongo[(MongoDB Replica Set)]
+    API2 --> Mongo
+    API3 --> Mongo
+
+    API1 --> Rabbit[RabbitMQ]
+    API2 --> Rabbit
+    API3 --> Rabbit
+
+    Rabbit --> Worker1[Worker 1]
+    Rabbit --> Worker2[Worker 2]
+
+    Worker1 --> Mongo
+    Worker2 --> Mongo
+
+    API1 -. Metricas .-> Prometheus
+    API2 -. Metricas .-> Prometheus
+    API3 -. Metricas .-> Prometheus
+    Worker1 -. Metricas .-> Prometheus
+    Worker2 -. Metricas .-> Prometheus
+
+    API1 -. Traces .-> Tempo
+    API2 -. Traces .-> Tempo
+    API3 -. Traces .-> Tempo
+    Worker1 -. Traces .-> Tempo
+    Worker2 -. Traces .-> Tempo
+
+    Prometheus --> Grafana
+    Tempo --> Grafana
+```
+
+As APIs são stateless e podem ser escaladas horizontalmente.
+
+O Nginx distribui as requisições entre as réplicas.
+
+O MongoDB mantém o estado persistido do sistema.
+
+O RabbitMQ desacopla a criação das reservas do processamento de pagamentos.
+
+Os Workers são processos independentes da API.
+
+## 4. Regras de negócio
+
+### Double Booking
+
+A reserva de assentos utiliza transações MongoDB e atualizações condicionais.
+
+Somente assentos disponíveis podem ser reservados.
+
+Uma reserva com múltiplos assentos é realizada de maneira atômica: todos os assentos são reservados ou nenhum deles.
+
+### Idempotência
+
+A chave Idempotency-Key é persistida no MongoDB com índice único.
+
+O conteúdo da requisição é representado por um hash SHA-256.
+
+Requisições repetidas com a mesma chave e conteúdo retornam a mesma reserva.
+
+A reutilização da chave com conteúdo diferente retorna HTTP 422.
+
+A solução funciona entre diferentes réplicas da API.
+
+### Optimistic Locking
+
+Os eventos possuem um campo version.
+
+As consultas retornam o cabeçalho ETag.
+
+As atualizações exigem o cabeçalho If-Match.
+
+A atualização é condicionada à versão persistida e incrementa a versão atomicamente.
+
+- Versão desatualizada: HTTP 412.
+- Ausência de If-Match: HTTP 428.
+
+### Estados da reserva
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> CONFIRMED: Pagamento aprovado
+    PENDING --> CANCELLED: Pagamento recusado
+```
+
+### Estados dos assentos
+
+```mermaid
+stateDiagram-v2
+    [*] --> AVAILABLE
+    AVAILABLE --> HELD: Reserva criada
+    HELD --> SOLD: Pagamento aprovado
+    HELD --> AVAILABLE: Pagamento recusado
+```
+
+A atualização da reserva e dos respectivos assentos ocorre dentro de uma transação MongoDB.
+
+## 5. Processamento assíncrono
+
+O pagamento é simulado por Workers independentes.
+
+A reserva é criada inicialmente com status PENDING.
+
+O Worker processa a mensagem e determina o resultado do pagamento.
+
+Em caso de aprovação, a reserva passa para CONFIRMED e os assentos para SOLD.
+
+Em caso de recusa, a reserva passa para CANCELLED e os assentos voltam para AVAILABLE.
+
+### Transactional Outbox
+
+A criação da reserva e do registro de outbox ocorre na mesma transação MongoDB.
+
+Um publicador consulta os registros pendentes e publica mensagens persistentes no RabbitMQ.
+
+O registro é marcado como publicado após a confirmação do broker.
+
+A utilização de locks temporários permite a recuperação de registros caso uma réplica seja interrompida.
+
+### Confiabilidade das mensagens
+
+- Fila durável.
+- Mensagens persistentes.
+- Publisher confirms.
+- ACK manual após processamento.
+- Reentrega em caso de falha.
+- Processamento idempotente no Worker.
+
+A entrega de mensagens segue o modelo at-least-once.
+
+O processamento utiliza atualização condicional do estado da reserva para impedir a aplicação duplicada dos efeitos de negócio.
+
+## 6. Configuração
+
+O arquivo .env.example contém um exemplo das configurações locais.
+
+| Variável | Valor padrão |
+|---|---|
+| PORT | 3001 |
+| RABBITMQ_QUEUE | reservation.created |
+| PAYMENT_MIN_LATENCY_MS | 200 |
+| PAYMENT_MAX_LATENCY_MS | 1500 |
+| PAYMENT_DECLINE_RATE | 0.2 |
+
+A configuração padrão simula uma taxa de recusa de pagamentos de 20%.
+
+O Docker Compose configura as conexões internas com MongoDB, RabbitMQ e Tempo.
+
+## 7. Endpoints
+
+| Método | Endpoint | Finalidade |
+|---|---|---|
+| POST | /events | Criar evento |
+| GET | /events/:id | Consultar evento |
+| PATCH | /events/:id | Atualizar evento |
+| GET | /events/:id/seats | Consultar assentos |
+| POST | /events/:id/reservations | Criar reserva |
+| GET | /reservations/:id | Consultar reserva |
+| GET | /health/live | Liveness |
+| GET | /health/ready | Readiness |
+| GET | /metrics | Métricas Prometheus |
+
+A especificação original da API está disponível em [openapi.yaml](openapi.yaml).
+
+### Exemplo de criação de evento
+
+```json
+{
+  "name": "Evento de demonstração",
+  "startsAt": "2027-03-10T20:00:00Z",
+  "rows": 3,
+  "seatsPerRow": 10
+}
+```
+
+### Exemplo de reserva
+
+Cabeçalho:
+
+```text
+Idempotency-Key: exemplo-reserva-001
+```
+
+Corpo:
+
+```json
+{
+  "seatIds": ["A1", "A2"]
+}
+```
+
+## 8. Observabilidade
+
+### Métricas
+
+O Prometheus coleta métricas das réplicas da API e dos Workers.
+
+O Grafana possui dashboard provisionado automaticamente.
+
+O dashboard apresenta indicadores como:
+
+- Taxa de requisições.
+- Latência P95.
+- Respostas HTTP 4xx e 5xx.
+- Reservas criadas.
+- Reservas confirmadas.
+- Reservas canceladas.
+- Conflitos de negócio.
+- Tempo de processamento das reservas.
+- Disponibilidade das instâncias.
+- Consumo de memória.
+
+### Logs
+
+A aplicação utiliza logs estruturados em JSON.
+
+Os logs HTTP incluem identificadores de trace, método, rota, status e duração.
+
+Os Workers registram identificadores das reservas processadas e resultados dos pagamentos.
+
+Consultar os logs:
+
+```bash
+docker compose logs -f api
+```
+
+```bash
+docker compose logs -f worker
+```
+
+### Tracing
+
+O OpenTelemetry realiza a instrumentação da aplicação.
+
+Os traces são exportados para o Grafana Tempo.
+
+O Grafana possui datasource do Tempo provisionado.
+
+As respostas HTTP incluem X-Trace-Id quando existe um contexto de trace ativo.
+
+### Health checks
+
+- Liveness verifica se a aplicação está em execução.
+- Readiness verifica a conectividade com MongoDB e RabbitMQ.
+
+## 9. Testes automatizados
+
+Para executar os testes localmente, instalar Node.js 24 e as dependências:
+
+```bash
+npm ci
+```
+
+### Testes unitários
+
+```bash
+npm test -- --runInBand
+```
+
+Resultado local: 7 suítes, 11 testes aprovados.
+
+### Testes de integração
+
+Com a infraestrutura Docker em execução:
+
+```bash
+npm run test:e2e
+```
+
+Resultado local: 6 testes aprovados.
+
+Os testes verificam:
+
+- Health checks.
+- Criação de eventos e assentos.
+- Optimistic Locking concorrente.
+- Idempotência.
+- Atomicidade de reservas inválidas.
+- Processamento de pagamentos e consistência dos assentos.
+
+## 10. Testes oficiais k6
+
+Os scripts originais foram preservados sem alterações.
+
+Com o k6 instalado:
+
+```bash
+k6 run k6/double-booking.js
+k6 run k6/idempotency.js
+k6 run k6/lost-update.js
+k6 run k6/chaos.js
+k6 run k6/load.js
+```
+
+Por padrão, os scripts utilizam http://localhost:8080.
+
+### Executar via Docker no Windows PowerShell
+
+```powershell
+docker run --rm -e BASE_URL=http://host.docker.internal:8080 -v "$($PWD.Path)/k6:/scripts:ro" grafana/k6:latest run /scripts/double-booking.js
+```
+
+Substituir o nome do script para executar os demais cenários.
+
+### Resultados locais
+
+Testes realizados em 08/12/2026 com três APIs e dois Workers.
+
+| Cenário | Resultado |
+|---|---|
+| Double Booking | 0 violações |
+| Idempotency | 0 violações |
+| Lost Update | 0 violações |
+| Chaos | 0 violações na execução k6 |
+| Load | Concluído com limitações de desempenho |
+
+### Double Booking
+
+- 100 usuários virtuais.
+- 2.000 iterações concluídas.
+- 2.528 requisições HTTP.
+- Zero violações.
+- Zero erros 5xx.
+
+### Idempotency
+
+- 30 usuários virtuais.
+- 355 requisições HTTP.
+- Zero violações sequenciais.
+- Zero violações paralelas.
+
+### Lost Update
+
+- 250 tentativas de atualização.
+- 5 atualizações aceitas.
+- 245 conflitos corretamente bloqueados.
+- Zero violações.
+
+### Chaos
+
+- 151 iterações concluídas.
+- Zero falhas na criação de reservas.
+- Zero violações.
+- Latência P95 de 73,94 ms.
+
+### Load Test
+
+| Indicador | Resultado |
+|---|---|
+| Requisições HTTP | 11.330 |
+| Reservas criadas | 1.420 |
+| Conflitos de reserva | 289 |
+| Taxa de falhas HTTP | 0,21% |
+| Latência P50 | 98,3 ms |
+| Latência P95 | 4,21 s |
+| Latência P99 | 5,50 s |
+| Iterações descartadas | 827 |
+| Duração | 2m55s |
+
+Foram observadas falhas de conexão e saturação do gerador de carga durante o pico de 150 iterações por segundo.
+
+Os containers permaneceram em execução e as três APIs estavam saudáveis após o teste.
+
+Os resultados representam o ambiente local utilizado, não uma garantia de capacidade em produção.
+
+## 11. Operação e resiliência
+
+### Escalar os serviços
+
+```bash
+docker compose up -d --scale api=3 --scale worker=2
+```
+
+### Interromper abruptamente um Worker
+
+```bash
+docker kill desafio_hunt-worker-1
+```
+
+### Restaurar o Worker
+
+```bash
+docker start desafio_hunt-worker-1
+```
+
+### Monitorar recursos
+
+```bash
+docker stats
+```
+
+### Encerrar a infraestrutura
+
+```bash
+docker compose down
+```
+
+Os volumes persistentes são preservados.
+
+Para remover também os dados locais:
+
+```bash
+docker compose down -v
+```
+
+ATENÇÃO: esse último comando remove os volumes e seus dados.
+
+## 12. Integração contínua
+
+O GitHub Actions está configurado para executar:
+
+1. Instalação das dependências.
+2. Validação TypeScript.
+3. Testes unitários.
+4. Compilação da aplicação.
+5. Validação do Docker Compose.
+6. Build da imagem Docker.
+7. Inicialização da infraestrutura distribuída.
+8. Testes de integração.
+9. Limpeza do ambiente temporário.
+
+O resultado das execuções pode ser consultado na aba Actions do repositório.
+
+## 13. Decisões técnicas e trade-offs
+
+### MongoDB
+
+O Replica Set permite transações envolvendo reservas, assentos e registros de outbox.
+
+A utilização de transações simplifica a garantia de atomicidade, mas possui custo adicional sob concorrência elevada.
+
+### RabbitMQ
+
+Foi escolhido por oferecer filas duráveis, confirmação de publicação, ACK manual, reentrega e integração com múltiplos consumidores.
+
+Para este cenário, oferece uma solução direta para processamento assíncrono de tarefas.
+
+### Nginx
+
+Foi escolhido como balanceador de carga por sua simplicidade e baixo consumo de recursos.
+
+### Transactional Outbox
+
+Reduz o risco de uma reserva persistida não gerar uma mensagem de processamento.
+
+O custo é a necessidade de consultas periódicas, armazenamento adicional e tratamento de possíveis mensagens duplicadas.
+
+### Optimistic Locking
+
+Evita bloqueios prolongados durante atualizações concorrentes de eventos.
+
+O cliente precisa consultar a versão atual quando recebe HTTP 412.
+
+## 14. Limitações e melhorias futuras
+
+- Ambiente local sem autenticação de clientes.
+- MongoDB e RabbitMQ sem alta disponibilidade entre múltiplos servidores.
+- Pagamento simulado, sem integração financeira real.
+- Limpeza periódica de registros antigos de outbox e idempotência.
+- Política de dead-letter queue e tratamento de mensagens com falhas persistentes.
+- Rotação e centralização dos logs.
+- Propagação completa do contexto de tracing entre API, outbox e Worker.
+- Ajuste de sampling de traces para cargas elevadas.
+- Investigação dos gargalos identificados no teste de carga.
+- Ampliação da cobertura dos testes automatizados.
+- Gerenciamento seguro de segredos em produção.
+
+A solução prioriza consistência das regras de negócio, recuperação de falhas, simplicidade operacional e execução reproduzível do desafio.
+
+## 15. Uso de inteligência artificial
+
+Foi utilizado o ChatGPT, da OpenAI, como ferramenta de apoio durante o desenvolvimento.
+
+O auxílio incluiu:
+
+- Planejamento da arquitetura.
+- Sugestões e geração de código.
+- Configuração da infraestrutura Docker.
+- Implementação de mecanismos de concorrência e mensageria.
+- Configuração de observabilidade.
+- Criação de testes automatizados.
+- Diagnóstico de erros.
+- Revisão e documentação do projeto.
+
+A implementação foi construída de forma incremental, com execução local dos comandos, testes e validação dos resultados.
+
+Os scripts oficiais k6 foram preservados.
+
+O uso de IA não substitui a necessidade de compreender, explicar, operar e modificar a solução durante a avaliação técnica.
+
+## 16. Enunciado original
+
+O enunciado original do desafio está preservado em [CHALLENGE.md](CHALLENGE.md).
+
+## Autor
+
+Levi
+
+GitHub: https://github.com/levisd
