@@ -5,6 +5,10 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { EventsModule } from './events/events.module';
+import { ReservationsModule } from './reservations/reservations.module';
+import { OutboxModule } from './outbox/outbox.module';
+import { MessagingModule } from './messaging/messaging.module';
+import { HealthModule } from './health/health.module';
 
 @Module({
   imports: [
@@ -20,6 +24,14 @@ import { EventsModule } from './events/events.module';
     }),
 
     EventsModule,
+
+    ReservationsModule,
+
+    OutboxModule,
+
+    MessagingModule,
+
+    HealthModule,
   ],
   controllers: [AppController],
   providers: [AppService],

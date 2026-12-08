@@ -241,9 +241,9 @@ export class EventsService {
           $inc: { version: 1 },
         },
         {
-          new: true,
-          runValidators: true,
-        },
+  returnDocument: 'after',
+  runValidators: true,
+},
       )
       .lean()
       .exec();
